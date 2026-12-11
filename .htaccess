@@ -1,0 +1,6 @@
+<Files "index.php">
+  Require all granted
+</Files>
+<FilesMatch "^(config|content|setup|remind)\.php$">
+  Require all denied
+</FilesMatch>
