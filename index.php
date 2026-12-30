@@ -6,9 +6,9 @@
 
 error_reporting(E_ALL & ~E_NOTICE);
 ini_set('display_errors', '0');
-define('DATA', __DIR__ . '/data');
 
 $CFG = require __DIR__ . '/config.php';
+define('DATA', $CFG['data_dir'] ?? __DIR__ . '/data'); // better: a folder outside the public web root
 $C   = require __DIR__ . '/' . ($CFG['content_file'] ?? 'content.php');
 if (!empty($CFG['timezone'])) date_default_timezone_set($CFG['timezone']);
 
@@ -17,14 +17,56 @@ $hdr = $_SERVER['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] ?? '';
 if (!hash_equals((string)$CFG['webhook_secret'], (string)$hdr)) { http_response_code(403); exit('forbidden'); }
 
 $update = json_decode(file_get_contents('php://input'), true);
-http_response_code(200);
-if (!$update) exit;
-
-try { handle($update); } catch (Throwable $e) { logx('ERR ' . $e->getMessage() . ' @' . $e->getLine()); }
+if (!is_array($update)) { http_response_code(200); exit; }
+receive($update);
 exit;
 }
 
 // ---------------------------------------------------------------- helpers
+function data_dir($sub) { $d = DATA . '/' . $sub; if (!is_dir($d)) @mkdir($d, 0700, true); return $d; }
+
+// Answer Telegram at once, so that a slow AI reply never makes it deliver the update again.
+function ack() {
+    ignore_user_abort(true); @set_time_limit(300);
+    http_response_code(200);
+    if (function_exists('fastcgi_finish_request')) { fastcgi_finish_request(); return; }
+    if (function_exists('litespeed_finish_request')) { litespeed_finish_request(); return; }
+    while (ob_get_level()) ob_end_clean();
+    header('Content-Length: 0'); header('Connection: close');
+    flush();
+}
+
+// Every update is stored first, handled once, and wiped after success. If handling breaks,
+// the owner gets the text (here on an exception, from remind.php after a crash).
+function receive($u) {
+    $f = null;
+    if (isset($u['update_id'])) {
+        $f = data_dir('seen') . '/' . (int)$u['update_id'];
+        $h = @fopen($f, 'x');
+        if (!$h) {
+            if (is_file($f)) { http_response_code(200); return; } // a repeat of a known update
+            logx('ERR cannot write to ' . DATA); http_response_code(500); return; // Telegram will retry
+        }
+        fwrite($h, json_encode($u, JSON_UNESCAPED_UNICODE)); fclose($h);
+    }
+    ack();
+    $chat = $u['message']['chat']['id'] ?? $u['callback_query']['message']['chat']['id'] ?? 0;
+    $lock = fopen(data_dir('locks') . '/' . (int)$chat, 'c'); // one chat = one update at a time
+    if ($lock) flock($lock, LOCK_EX);
+    try { handle($u); }
+    catch (Throwable $e) { logx('ERR ' . $e->getMessage() . ' @' . $e->getLine()); rescue($u); }
+    if ($f) file_put_contents($f, '');
+    if ($lock) { flock($lock, LOCK_UN); fclose($lock); }
+    outbox_flush(5, 60);
+}
+
+// The update could not be handled: pass its text to the owner.
+function rescue($u) {
+    $m = $u['message'] ?? null;
+    $text = trim($m['text'] ?? ($m['contact']['phone_number'] ?? ''));
+    if ($text !== '') notify_owner('⚠️ ' . t('owner_question') . ' #c' . (int)$m['chat']['id'] . ":\n\n" . h($text));
+}
+
 function logx($s) { @file_put_contents(DATA . '/bot.log', date('c') . ' ' . $s . "\n", FILE_APPEND); }
 
 // UI text from content.php: t('key', ['name' => 'Ann']) replaces {name}
@@ -35,7 +77,7 @@ function t($key, $vars = []) {
     return $s;
 }
 
-function api($method, $params) {
+function api($method, $params, $again = false) {
     global $CFG;
     $ch = curl_init(($CFG['api_base'] ?? 'https://api.telegram.org') . '/bot' . $CFG['bot_token'] . '/' . $method);
     curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15,
@@ -44,7 +86,9 @@ function api($method, $params) {
     $r = curl_exec($ch);
     if ($r === false) logx('TG curl ' . curl_error($ch));
     curl_close($ch);
-    $j = json_decode($r, true);
+    $j = json_decode((string)$r, true);
+    $wait = (int)($j['parameters']['retry_after'] ?? 0);
+    if ($wait > 0 && $wait <= 5 && !$again) { sleep($wait); return api($method, $params, true); }
     if (empty($j['ok'])) logx("TG $method fail: " . substr((string)$r, 0, 300));
     return $j;
 }
@@ -74,20 +118,66 @@ function owner_id() {
 }
 
 function who($from) {
-    $n = trim(($from['first_name'] ?? '') . ' ' . ($from['last_name'] ?? ''));
+    $n = str_replace('#', '', trim(($from['first_name'] ?? '') . ' ' . ($from['last_name'] ?? ''))); // no fake #c<chat>
     $u = !empty($from['username']) ? ' @' . $from['username'] : '';
     return h($n) . $u . ' <a href="tg://user?id=' . (int)$from['id'] . '">' . t('profile') . '</a>';
 }
 
+// Messages to the owner go through data/outbox: a file is removed only after Telegram accepts it.
+// Leftovers are retried on the next updates and from remind.php, so nothing is lost.
 function notify_owner($text) {
+    $f = data_dir('outbox') . '/' . sprintf('%.4f', microtime(true)) . '_' . bin2hex(random_bytes(4)) . '.json';
+    if (file_put_contents($f, json_encode(['text' => $text], JSON_UNESCAPED_UNICODE), LOCK_EX) === false) logx('ERR outbox write');
+    return outbox_send($f, $text);
+}
+
+function outbox_send($f, $text) {
     $o = owner_id();
-    if ($o) send($o, $text); else logx('NO OWNER: ' . strip_tags($text));
+    if (!$o) return false;
+    $h = @fopen($f, 'r');
+    if ($h && !flock($h, LOCK_EX | LOCK_NB)) { fclose($h); return false; } // another process is sending it
+    if (!is_file($f)) { if ($h) { flock($h, LOCK_UN); fclose($h); } return true; }
+    $r = send($o, $text);
+    $ok = !empty($r['ok']);
+    if (!$ok && ($r['error_code'] ?? 0) == 400) { // too long or bad markup: send as plain text in parts
+        $plain = html_entity_decode(strip_tags($text), ENT_QUOTES, 'UTF-8');
+        $tag = preg_match('~#c\d+~', strtok($plain, "\n"), $m) ? $m[0] . "\n" : '';
+        $ok = true;
+        foreach (preg_split('~(?<=\G.{1800})~su', $plain, -1, PREG_SPLIT_NO_EMPTY) as $i => $part) {
+            $r = api('sendMessage', ['chat_id' => $o, 'text' => ($i ? $tag : '') . $part, 'disable_web_page_preview' => true]);
+            if (empty($r['ok'])) $ok = false;
+        }
+    }
+    if ($ok) @unlink($f);
+    if ($h) { flock($h, LOCK_UN); fclose($h); }
+    return $ok;
+}
+
+function outbox_flush($max = 50, $min_age = 0) {
+    $n = 0;
+    foreach (glob(DATA . '/outbox/*.json') ?: [] as $f) {
+        if ($max-- <= 0) break;
+        if (time() - (int)@filemtime($f) < $min_age) continue;
+        $j = json_decode((string)@file_get_contents($f), true);
+        if (!isset($j['text'])) continue;
+        if (outbox_send($f, $j['text'])) $n++; else break; // Telegram is down: try later
+    }
+    return $n;
+}
+
+// A cell that starts with = + - @ would run as a formula in Excel or Google Sheets.
+function cell($v) { $v = (string)$v; return preg_match('~^\s*[=+\-@]~u', $v) ? "'" . $v : $v; }
+function csv_add($name, $row) {
+    $fh = fopen(DATA . '/' . $name, 'a');
+    if (!$fh) { logx('ERR csv ' . $name); return; }
+    flock($fh, LOCK_EX); fputcsv($fh, array_map('cell', $row), ';', '"', '\\'); flock($fh, LOCK_UN); fclose($fh);
 }
 
 // Optional: push each lead to a Google Sheet via an Apps Script web app (google-sheet.gs)
 function sheet_push($row) {
     global $CFG;
     if (empty($CFG['sheet_url'])) return;
+    $row = array_map('cell', $row);
     $row['secret'] = $CFG['sheet_secret'] ?? '';
     $ch = curl_init($CFG['sheet_url']);
     curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15, CURLOPT_FOLLOWLOCATION => true,
@@ -157,10 +247,96 @@ function show_faq($chat) {
     send($chat, t('faq_title'), ikb($rows));
 }
 
+// ---------------------------------------------------------------- consent, limits, data removal
+// Personal data is taken only after the user agrees. Leave 'privacy_url' empty in config.php to switch this off.
+function consent_ok($s) { global $CFG; return empty($CFG['privacy_url']) || !empty($s['consent']); }
+
+// $next: what to continue with after "I agree": ['lead', service] | ['human'] | ['text', message]
+function consent_ask($chat, &$s, $next) {
+    global $CFG;
+    $s['step'] = 'consent'; $s['next'] = $next; $s['reminded'] = false;
+    return send($chat, t('consent_ask', ['url' => h($CFG['privacy_url'])]), ikb([[btn(t('btn_agree'), 'consent:yes')], [btn(t('btn_cancel'), 'menu:main')]]));
+}
+
+// true = go on. Over the limit the user is told once that the message was not accepted.
+function rate_ok($chat, &$s) {
+    global $CFG;
+    $min = (int)(time() / 60);
+    if (($s['rl'][0] ?? 0) !== $min) $s['rl'] = [$min, 0];
+    $n = ++$s['rl'][1]; $max = $CFG['rate_per_minute'] ?? 20;
+    if ($n === $max + 1) send($chat, t('too_many'));
+    if ($n <= $max + 1) st_save($chat, $s);
+    return $n <= $max;
+}
+
+// AI answers per day for the whole bot
+function ai_budget() {
+    global $CFG;
+    $h = fopen(DATA . '/ai_day.json', 'c+'); if (!$h) return false;
+    flock($h, LOCK_EX);
+    $j = json_decode(stream_get_contents($h), true); $d = date('Y-m-d');
+    $n = ($j[0] ?? '') === $d ? (int)$j[1] : 0;
+    $ok = $n < ($CFG['ai_total_daily_limit'] ?? 300);
+    if ($ok) { ftruncate($h, 0); rewind($h); fwrite($h, json_encode([$d, $n + 1])); }
+    fflush($h); flock($h, LOCK_UN); fclose($h);
+    return $ok;
+}
+
+// Keep only the rows of data/<name> for which $keep($row) is true
+function csv_filter($name, $keep) {
+    $h = @fopen(DATA . '/' . $name, 'r+'); if (!$h) return;
+    flock($h, LOCK_EX); $rows = []; $cut = 0;
+    while (($r = fgetcsv($h, 0, ';', '"', '\\')) !== false) { if ($keep($r)) $rows[] = $r; else $cut++; }
+    if ($cut) { ftruncate($h, 0); rewind($h); foreach ($rows as $r) fputcsv($h, $r, ';', '"', '\\'); fflush($h); }
+    flock($h, LOCK_UN); fclose($h);
+}
+
+function forget($chat) {
+    foreach (['leads.csv', 'questions.csv', 'consents.csv'] as $f)
+        csv_filter($f, function ($r) use ($chat) { return (string)($r[1] ?? '') !== (string)$chat; });
+    @unlink(DATA . '/u_' . (int)$chat . '.json');
+}
+
+function forward_question($chat, &$s, $from, $text) {
+    csv_add('questions.csv', [date('Y-m-d H:i'), $chat, $from['username'] ?? '', $text]);
+    notify_owner(t('owner_question') . " #c" . (int)$chat . " " . who($from) . ":\n\n" . h($text) . "\n\n<i>" . t('owner_reply_hint') . "</i>");
+    send($chat, t('question_forwarded'), $s['human'] ? null : main_menu());
+}
+
+function free_text($chat, &$s, $from, $text) {
+    global $C, $CFG;
+    if (!$s['human'] && ai_on()) {
+        $today = date('Y-m-d');
+        if ($s['ai_day'] !== $today) { $s['ai_day'] = $today; $s['ai_n'] = 0; }
+        if ($s['ai_n'] < ($CFG['ai_daily_limit'] ?? 30) && ai_budget()) {
+            $s['ai_n']++;
+            api('sendChatAction', ['chat_id' => $chat, 'action' => 'typing']);
+            $a = ai_reply($s, $text);
+            if ($a) {
+                $tag = $C['ai_lead_tag'] ?? '[LEAD]';
+                $lead = mb_strpos($a, $tag) !== false;
+                $a = trim(str_replace($tag, '', $a));
+                $kb = $lead ? ikb([[btn(t('btn_lead'), 'lead:start')], [btn(t('btn_human'), 'menu:human')]])
+                            : ikb([[btn(t('btn_services'), 'menu:services'), btn(t('btn_human'), 'menu:human')]]);
+                $r = send($chat, h($a), $kb);
+                if (!empty($r['ok'])) return;
+            }
+        }
+    }
+    forward_question($chat, $s, $from, $text);
+}
+
+function human_start($chat, &$s) {
+    $s['human'] = true; $s['step'] = '';
+    send($chat, t('human_prompt'), ikb([[btn(t('btn_back_menu'), 'menu:main')]]));
+}
+
 // ---------------------------------------------------------------- lead form
 // Steps: service -> task -> budget -> timing -> contact. The "urgent" flow skips budget/timing.
 function lead_start($chat, &$s, $svc = '') {
     global $C;
+    if ($svc !== '' && $svc === ($C['urgent']['service'] ?? null)) $svc = 'urgent';
+    if (!consent_ok($s)) return consent_ask($chat, $s, ['lead', $svc]);
     $s['lead'] = ['service' => $svc]; $s['human'] = false; $s['reminded'] = false;
     if ($svc === 'urgent') {
         $s['step'] = 'task';
@@ -179,6 +355,7 @@ function lead_start($chat, &$s, $svc = '') {
 
 function lead_resume($chat, &$s) {
     $st = $s['step'];
+    if ($st === 'consent') return consent_ask($chat, $s, $s['next'] ?? ['lead', '']);
     if ($st === 'budget') return lead_ask_budget($chat, $s);
     if ($st === 'timing') return lead_ask_timing($chat, $s);
     if ($st === 'contact') return lead_ask_contact($chat, $s);
@@ -214,6 +391,8 @@ function lead_finish($chat, &$s, $from) {
     $svc = $l['service'] === 'urgent' ? $C['urgent']['button']
          : (isset($C['services'][$l['service']]) ? $C['services'][$l['service']]['title'] : t('other'));
     $hot = ($l['service'] === 'urgent' || ($l['timing'] ?? '') === ($C['timing'][0] ?? '')) ? '🔥 ' : '';
+    $row = [date('Y-m-d H:i'), $chat, $from['username'] ?? '', $svc, $l['task'] ?? '', $l['budget'] ?? '', $l['timing'] ?? '', $l['contact'] ?? ''];
+    csv_add('leads.csv', $row); // the lead is on disk before anything is sent
     notify_owner($hot . t('owner_new_lead') . " #c" . (int)$chat . "\n\n" .
         t('f_service') . ": " . h($svc) . "\n" .
         t('f_task') . ": " . h($l['task'] ?? '') . "\n" .
@@ -221,8 +400,6 @@ function lead_finish($chat, &$s, $from) {
         (isset($l['timing']) ? t('f_timing') . ": " . h($l['timing']) . "\n" : '') .
         t('f_contact') . ": " . h($l['contact'] ?? '') . "\n" .
         t('f_client') . ": " . who($from) . "\n\n<i>" . t('owner_reply_hint') . "</i>");
-    $row = [date('Y-m-d H:i'), $chat, $from['username'] ?? '', $svc, $l['task'] ?? '', $l['budget'] ?? '', $l['timing'] ?? '', $l['contact'] ?? ''];
-    $fh = fopen(DATA . '/leads.csv', 'a'); fputcsv($fh, $row, ';'); fclose($fh);
     sheet_push(['date' => $row[0], 'chat_id' => $chat, 'username' => $row[2], 'name' => trim(($from['first_name'] ?? '') . ' ' . ($from['last_name'] ?? '')),
         'service' => $svc, 'task' => $row[4], 'budget' => $row[5], 'timing' => $row[6], 'contact' => $row[7], 'source' => $s['src'] ?? '']);
     $s['step'] = ''; $s['lead'] = [];
@@ -233,16 +410,14 @@ function lead_finish($chat, &$s, $from) {
 // ---------------------------------------------------------------- AI
 // Token usage log: data/usage.csv (date;time;model;prompt;completion;total)
 function usage_log($model, $u) {
-    $fh = fopen(DATA . '/usage.csv', 'a');
-    fputcsv($fh, [date('Y-m-d'), date('H:i:s'), $model, (int)($u['prompt_tokens'] ?? 0), (int)($u['completion_tokens'] ?? 0), (int)($u['total_tokens'] ?? 0)], ';');
-    fclose($fh);
+    csv_add('usage.csv', [date('Y-m-d'), date('H:i:s'), $model, (int)($u['prompt_tokens'] ?? 0), (int)($u['completion_tokens'] ?? 0), (int)($u['total_tokens'] ?? 0)]);
 }
 
 function usage_stats() {
     $f = DATA . '/usage.csv';
     $d = date('Y-m-d'); $m = date('Y-m'); $t = ['day' => [0, 0], 'month' => [0, 0], 'all' => [0, 0]];
     if (is_file($f)) foreach (file($f) as $line) {
-        $r = str_getcsv(trim($line), ';'); if (count($r) < 6) continue;
+        $r = str_getcsv(trim($line), ';', '"', '\\'); if (count($r) < 6) continue;
         $n = (int)$r[5];
         $t['all'][0]++; $t['all'][1] += $n;
         if (strpos($r[0], $m) === 0) { $t['month'][0]++; $t['month'][1] += $n; }
@@ -312,7 +487,7 @@ function ai_reply(&$s, $text) {
     for ($try = 0; $try < 3; $try++) { // retry twice on 429 (rate limit)
         if ($try > 0) sleep($try * 2);
         $ch = curl_init($url);
-        curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 40,
+        curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30,
             CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json', $auth],
             CURLOPT_POSTFIELDS => $body]);
         ai_curl_tls($ch);
@@ -349,13 +524,25 @@ function handle($u) {
             return send($chat, t('bc_done', ['ok' => $ok, 'fail' => $fail]));
         }
         $s = st_load($chat);
-        if ($d === 'menu:main')      { $s['step'] = ''; $s['human'] = false; send($chat, t('main_menu'), main_menu()); }
+        if ((int)$chat !== owner_id() && !rate_ok($chat, $s)) return;
+        if ($d === 'consent:yes') {
+            if ($s['step'] !== 'consent') return;
+            $s['consent'] = date('c'); $next = $s['next'] ?? ['lead', '']; $s['step'] = ''; unset($s['next']);
+            csv_add('consents.csv', [$s['consent'], $chat, $CFG['privacy_url'] ?? '']);
+            if ($next[0] === 'human') human_start($chat, $s);
+            elseif ($next[0] === 'text') free_text($chat, $s, $from, $next[1]);
+            else lead_start($chat, $s, $next[1] ?? '');
+            return st_save($chat, $s);
+        }
+        if ($d === 'del:yes') {
+            forget($chat);
+            notify_owner(t('owner_forget') . ' #c' . (int)$chat);
+            return send($chat, t('forget_done'));
+        }
+        if ($d === 'menu:main')      { $s['step'] = ''; $s['human'] = false; unset($s['next']); send($chat, t('main_menu'), main_menu()); }
         elseif ($d === 'menu:services') show_services($chat);
         elseif ($d === 'menu:faq')   show_faq($chat);
-        elseif ($d === 'menu:human') {
-            $s['human'] = true; $s['step'] = '';
-            send($chat, t('human_prompt'), ikb([[btn(t('btn_back_menu'), 'menu:main')]]));
-        }
+        elseif ($d === 'menu:human') { if (consent_ok($s)) human_start($chat, $s); else consent_ask($chat, $s, ['human']); }
         elseif (strpos($d, 'svc:') === 0) show_service($chat, substr($d, 4));
         elseif (strpos($d, 'faq:') === 0) {
             $f = $C['faq'][(int)substr($d, 4)] ?? null;
@@ -363,11 +550,12 @@ function handle($u) {
         }
         elseif ($d === 'lead:start') lead_start($chat, $s);
         elseif ($d === 'lead:resume') lead_resume($chat, $s);
-        elseif ($d === 'lead:urgent' && !empty($C['urgent'])) lead_start($chat, $s, 'urgent');
+        elseif (($d === 'lead:urgent' || $d === 'lead:hack') && !empty($C['urgent'])) lead_start($chat, $s, 'urgent');
         elseif (strpos($d, 'lead:svc:') === 0) lead_start($chat, $s, substr($d, 9));
         elseif (strpos($d, 'lsvc:') === 0 && $s['step'] === 'service') {
-            $s['lead']['service'] = substr($d, 5); $s['step'] = 'task';
-            send($chat, t('ask_task'));
+            $k = substr($d, 5);
+            if ($k === ($C['urgent']['service'] ?? null)) lead_start($chat, $s, 'urgent');
+            else { $s['lead']['service'] = $k; $s['step'] = 'task'; send($chat, t('ask_task')); }
         }
         elseif (strpos($d, 'bud:') === 0 && $s['step'] === 'budget') { $s['lead']['budget'] = $C['budgets'][(int)substr($d, 4)] ?? ''; lead_ask_timing($chat, $s); }
         elseif (strpos($d, 'tim:') === 0 && $s['step'] === 'timing') { $s['lead']['timing'] = $C['timing'][(int)substr($d, 4)] ?? ''; lead_ask_contact($chat, $s); }
@@ -381,12 +569,13 @@ function handle($u) {
 
     // --- owner
     if (preg_match('~^/owner\s+(\S+)~', $text, $mm)) {
-        if (hash_equals((string)$CFG['webhook_secret'], $mm[1])) { file_put_contents(DATA . '/owner.json', json_encode((int)$chat)); send($chat, t('owner_set')); }
+        // Works only until an owner is set. To change the owner later, edit owner_chat_id in config.php.
+        if (!owner_id() && hash_equals((string)$CFG['webhook_secret'], $mm[1])) { file_put_contents(DATA . '/owner.json', json_encode((int)$chat)); send($chat, t('owner_set')); }
         return;
     }
     if ((int)$chat === owner_id()) {
         // Owner replies to a lead/question message -> the reply goes to that client
-        if (isset($m['reply_to_message']) && preg_match('~#c(\d+)~', $m['reply_to_message']['text'] ?? '', $mm)) {
+        if (isset($m['reply_to_message']) && preg_match('~^[^\n]*#c(\d+)~', $m['reply_to_message']['text'] ?? '', $mm)) {
             if ($text === '') return send($chat, t('owner_text_only'));
             $r = send((int)$mm[1], t('reply_prefix') . "\n" . h($text));
             send($chat, !empty($r['ok']) ? t('owner_sent') : t('owner_send_fail'));
@@ -409,20 +598,23 @@ function handle($u) {
     }
 
     $s = st_load($chat);
+    if ((int)$chat !== owner_id() && !rate_ok($chat, $s)) return;
 
     if ($text === '/start' || strpos($text, '/start ') === 0 || $text === '/menu') {
-        $s['step'] = ''; $s['human'] = false; st_save($chat, $s);
+        $s['step'] = ''; $s['human'] = false; unset($s['next']); st_save($chat, $s);
         if ($text !== '/menu' && empty($s['seen'])) {
             // deep link t.me/<bot>?start=site -> source "site"
-            $s['seen'] = 1; $s['src'] = substr($text, 7); st_save($chat, $s);
-            notify_owner(t('owner_new_visitor') . ' ' . who($from) . (strlen($text) > 7 ? "\n" . t('f_source') . ': ' . h(substr($text, 7)) : ''));
+            $s['seen'] = 1; $s['src'] = str_replace('#', '', mb_substr($text, 7, 64)); st_save($chat, $s);
+            notify_owner(t('owner_new_visitor') . ' ' . (consent_ok($s) ? who($from) : '') . ($s['src'] !== '' ? "\n" . t('f_source') . ': ' . h($s['src']) : '')); // no name before consent
         }
         return show_start($chat, $from);
     }
     if ($text === '/price') return show_services($chat);
     if ($text === '/stop') { $s['unsub'] = 1; st_save($chat, $s); return send($chat, t('unsubscribed')); }
     if ($text === '/subscribe') { $s['unsub'] = 0; st_save($chat, $s); return send($chat, t('subscribed')); }
-    if ($text === '/lead') { lead_start($chat, $s); return st_save($chat, $s); }
+    if ($text === '/privacy') return send($chat, t('privacy', ['url' => h($CFG['privacy_url'] ?? '')]));
+    if ($text === '/delete') return send($chat, t('forget_ask'), ikb([[btn(t('btn_forget'), 'del:yes')], [btn(t('btn_cancel'), 'menu:main')]]));
+    if ($text === '/lead' || $text === '/diag') { lead_start($chat, $s); return st_save($chat, $s); }
 
     // --- lead form steps
     if ($s['step'] === 'task' && $text !== '') {
@@ -438,27 +630,13 @@ function handle($u) {
     }
     if (in_array($s['step'], ['service', 'budget', 'timing'])) { send($chat, t('use_buttons')); return; }
     if ($text === '') { send($chat, t('text_only'), main_menu()); return; }
+    if (!consent_ok($s)) { // keep every message typed before the user agrees
+        $prev = ($s['step'] === 'consent' && ($s['next'][0] ?? '') === 'text') ? $s['next'][1] . "\n" : '';
+        consent_ask($chat, $s, ['text', mb_substr($prev . $text, 0, 6000)]);
+        return st_save($chat, $s);
+    }
 
     // --- free text: AI consultant, or forward to the owner
-    if (!$s['human'] && ai_on()) {
-        $today = date('Y-m-d');
-        if ($s['ai_day'] !== $today) { $s['ai_day'] = $today; $s['ai_n'] = 0; }
-        if ($s['ai_n'] < ($CFG['ai_daily_limit'] ?? 30)) {
-            $s['ai_n']++;
-            api('sendChatAction', ['chat_id' => $chat, 'action' => 'typing']);
-            $a = ai_reply($s, $text);
-            if ($a) {
-                $tag = $C['ai_lead_tag'] ?? '[LEAD]';
-                $lead = mb_strpos($a, $tag) !== false;
-                $a = trim(str_replace($tag, '', $a));
-                $kb = $lead ? ikb([[btn(t('btn_lead'), 'lead:start')], [btn(t('btn_human'), 'menu:human')]])
-                            : ikb([[btn(t('btn_services'), 'menu:services'), btn(t('btn_human'), 'menu:human')]]);
-                send($chat, h($a), $kb);
-                return st_save($chat, $s);
-            }
-        }
-    }
-    notify_owner(t('owner_question') . " #c" . (int)$chat . " " . who($from) . ":\n\n" . h(mb_substr($text, 0, 3000)) . "\n\n<i>" . t('owner_reply_hint') . "</i>");
-    send($chat, t('question_forwarded'), $s['human'] ? null : main_menu());
+    free_text($chat, $s, $from, $text);
     st_save($chat, $s);
 }

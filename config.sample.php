@@ -3,10 +3,20 @@
 return [
     'bot_token'      => '123456:ABC...',            // from @BotFather
     'webhook_secret' => 'make-up-a-long-random-string', // A-Z a-z 0-9 _ - , 16+ chars
-    'owner_chat_id'  => 0,                          // set automatically by /owner <webhook_secret>
+    'owner_chat_id'  => 0,                          // your Telegram id; or send /owner <webhook_secret> once
     'site'           => 'https://example.com',      // service links = site + service url
     'content_file'   => 'content.php',              // or 'examples/content.ru.php'
     'timezone'       => 'UTC',
+
+    // Data outside the public web root is safer, e.g. '/home/user/private/tgbot-data'. Default: ./data
+    // 'data_dir'    => '/home/user/private/tgbot-data',
+
+    // Consent before collecting personal data. Empty = off.
+    'privacy_url'     => '',             // e.g. https://example.com/privacy-policy/
+    'rate_per_minute' => 20,             // messages accepted per user per minute
+    'keep_dialog_days' => 90,            // remind.php removes the chat history after this many days of silence
+    'keep_leads_days'  => 365,           // ... and leads and questions after this many days
+    'health_urls'      => [],            // e.g. ['https://example.com/' => 200]; remind.php reports a failure to the owner
 
     // Optional: Google Sheet of leads (web app from google-sheet.gs). Empty = off.
     'sheet_url'    => '',
@@ -16,6 +26,7 @@ return [
     // ai_provider = 'openai' (any OpenAI-compatible Chat Completions API) or 'gigachat'.
     'ai_provider'    => 'openai',
     'ai_daily_limit' => 30,              // AI answers per user per day
+    'ai_total_daily_limit' => 300,       // AI answers per day for all users
     // OpenAI-compatible examples:
     //   OpenAI:     url https://api.openai.com/v1/chat/completions, model gpt-4o-mini
     //   OpenRouter: url https://openrouter.ai/api/v1/chat/completions, model e.g. openai/gpt-4o-mini
